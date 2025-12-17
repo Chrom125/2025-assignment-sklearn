@@ -55,10 +55,13 @@ from sklearn.base import BaseEstimator
 from sklearn.base import ClassifierMixin
 
 from sklearn.model_selection import BaseCrossValidator
+from sklearn.utils.multiclass import check_classification_targets
 
 from sklearn.utils.validation import check_is_fitted
 from sklearn.utils.validation import validate_data
 from sklearn.metrics.pairwise import pairwise_distances
+
+from collections import Counter
 
 
 class KNearestNeighbors(ClassifierMixin, BaseEstimator):
@@ -82,6 +85,15 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         self : instance of KNearestNeighbors
             The current instance of the classifier
         """
+        X, y = validate_data(self, X, y, dtype=np.float64)
+
+        check_classification_targets(y)
+
+        self.classes_ = np.unique(y)
+
+        self.X_ = X
+        self.y_ = y
+
         return self
 
     def predict(self, X):
@@ -97,7 +109,28 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         y : ndarray, shape (n_test_samples,)
             Predicted class labels for each test data sample.
         """
-        y_pred = np.zeros(X.shape[0])
+        check_is_fitted(self)
+        X = validate_data(self, X, reset=False)
+
+        X_train = self.X_
+        y_train = self.y_
+
+        y_pred = np.empty(X.shape[0], dtype=self.classes_.dtype)
+
+        distance = pairwise_distances(X, X_train)
+
+        minimum = np.zeros((len(distance), self.n_neighbors), dtype="int16")
+
+        indices_de_ligne = np.arange(distance.shape[0])
+
+        for i in range(self.n_neighbors):
+            minimum[:, i] = distance.argmin(axis=1)
+            distance[indices_de_ligne, minimum[:, i]] = distance.max(axis=1)
+
+        for i in range(len(y_pred)):
+            nombre = Counter(y_train[minimum[i, :]])
+            y_pred[i] = nombre.most_common(1)[0][0]
+
         return y_pred
 
     def score(self, X, y):
@@ -115,7 +148,11 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         score : float
             Accuracy of the model computed for the (X, y) pairs.
         """
-        return 0.
+        X, y = validate_data(self, X, y, reset=False)
+
+        y_pred = self.predict(X)
+
+        return np.mean(y_pred == y)
 
 
 class MonthlySplit(BaseCrossValidator):
@@ -155,7 +192,27 @@ class MonthlySplit(BaseCrossValidator):
         n_splits : int
             The number of splits.
         """
-        return 0
+        if self.time_col == "index":
+            if not isinstance(X.index, pd.DatetimeIndex):
+                raise ValueError("Index should be a datetimeIndex.")
+
+            X = X.sort_index()
+            months = X.index.month
+
+        else:
+            if not isinstance(X[self.time_col].iloc[0], pd.Timestamp):
+                raise ValueError("Index should be a datetime.")
+
+            X = X.sort_values(self.time_col)
+            months = X[self.time_col].dt.month
+
+        months_simplified = []
+
+        for m in months:
+            if not months_simplified or m != months_simplified[-1]:
+                months_simplified.append(m)
+
+        return len(months_simplified)-1
 
     def split(self, X, y, groups=None):
         """Generate indices to split data into training and test set.
@@ -177,12 +234,29 @@ class MonthlySplit(BaseCrossValidator):
         idx_test : ndarray
             The testing set indices for that split.
         """
+        if self.time_col == "index":
+            if not isinstance(X.index, pd.DatetimeIndex):
+                raise ValueError("Index should be a datetimeIndex.")
 
-        n_samples = X.shape[0]
+            split_data = pd.Series(X.index.month/12 + X.index.year,
+                                   index=X.index,
+                                   name="split").rank(method="dense")
+            split_data = split_data.reset_index()
+
+        else:
+            if not isinstance(X[self.time_col].iloc[0], pd.Timestamp):
+                raise ValueError("Index should be a datetime.")
+
+            split_data = pd.Series(X[self.time_col].dt.month/12 +
+                                   X[self.time_col].dt.year,
+                                   name="split").rank(method="dense")
+            split_data = split_data.reset_index()
+
         n_splits = self.get_n_splits(X, y, groups)
-        for i in range(n_splits):
-            idx_train = range(n_samples)
-            idx_test = range(n_samples)
+
+        for i in range(1, n_splits+1):
+            idx_train = split_data.index[split_data["split"] == i].to_list()
+            idx_test = split_data.index[split_data["split"] == i+1].to_list()
             yield (
                 idx_train, idx_test
             )
